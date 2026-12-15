@@ -139,7 +139,7 @@ class SnipeItClient:
             "Authorization": f"Bearer {api_token}",
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": "CheckWarranty-SnipeIT-Sync/1.0",
+            "User-Agent": "CheckWarranty-SnipeIT-Sync/1.1.0",
         }
 
     def _request(self, method: str, url: str, data: Optional[Dict[str, Any]] = None) -> Any:
@@ -207,7 +207,7 @@ class CheckWarrantyClient:
             "X-API-Key": api_key,
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": "CheckWarranty-SnipeIT-Sync/1.0",
+            "User-Agent": "CheckWarranty-SnipeIT-Sync/1.1.0",
         }
 
     def _request(self, method: str, path: str, data: Optional[Dict[str, Any]] = None, extra_headers: Optional[Dict[str, str]] = None) -> Any:

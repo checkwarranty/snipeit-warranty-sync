@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "checkwarranty-snipeit-sync"
-version = "1.0.1"
+version = "1.1.0"
 authors = [
   { name = "CheckWarranty Team", email = "support@checkwarranty.info" },
 ]

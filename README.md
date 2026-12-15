@@ -219,7 +219,7 @@ docker compose run --rm warranty-sync
 MIT License. Designed and maintained by the CheckWarranty team.
 For questions or API support, visit [CheckWarranty Documentation](https://checkwarranty.info/docs/api).
 
-## Installable CLI (1.0.1)
+## Installable CLI (1.1.0)
 
 Build and install locally with `python -m pip install .`, or install the wheel
 from a GitHub release. PyPI publication is pending account/publisher setup.
