@@ -38,18 +38,23 @@ logging.basicConfig(
 logger = logging.getLogger("checkwarranty-sync")
 
 
-def detect_brand(serial: str, model_name: str = "") -> Optional[str]:
-    """Infer manufacturer from serial number syntax or model name."""
+def detect_brand(serial: str, model_name: str = "", manufacturer_name: str = "") -> Optional[str]:
+    """Infer manufacturer from manufacturer name, model name, or serial number syntax."""
     s_upper = (serial or "").strip().upper()
     m_lower = (model_name or "").strip().lower()
+    mfg_lower = (manufacturer_name or "").strip().lower()
+    combined = f"{mfg_lower} {m_lower}".strip()
 
-    if any(k in m_lower for k in ("dell", "latitude", "optiplex", "precision", "vostro", "xps")):
+    if any(k in combined for k in ("dell", "latitude", "optiplex", "precision", "vostro", "xps", "poweredge")):
         return "dell"
-    if any(k in m_lower for k in ("lenovo", "thinkpad", "thinkcentre", "ideapad", "thinkstation")):
+    if any(k in combined for k in ("lenovo", "thinkpad", "thinkcentre", "ideapad", "thinkstation", "thinksystem")):
         return "lenovo"
-    if re.search(r"\b(hp|hewlett[\s-]packard|elitebook|probook|zbook|compaq)\b", m_lower):
+    # Check HPE before HP Inc. so "Hewlett Packard Enterprise" / "ProLiant" never map to "hp".
+    if re.search(r"\b(hpe|hewlett[\s-]packard[\s-]+enterprise|proliant|apollo|synergy|nimble|alletra|aruba)\b", combined):
+        return "hpe"
+    if re.search(r"\b(hp|hewlett[\s-]packard|elitebook|probook|zbook|compaq)\b", combined):
         return "hp"
-    if any(k in m_lower for k in ("apple", "macbook", "imac", "mac mini", "mac studio")):
+    if any(k in combined for k in ("apple", "macbook", "imac", "mac mini", "mac studio")):
         return "apple"
 
     # Syntax heuristics
@@ -57,12 +62,43 @@ def detect_brand(serial: str, model_name: str = "") -> Optional[str]:
         return "dell"
     if len(s_upper) == 8 and s_upper.isalnum():
         return "lenovo"
+    if len(s_upper) == 10 and (s_upper.startswith("2M2") or s_upper.startswith("MXQ")):
+        return "hpe"
     if len(s_upper) == 10 and (s_upper.startswith("5CG") or s_upper.startswith("5CD") or s_upper.startswith("CND")):
         return "hp"
     if len(s_upper) == 12 and s_upper.startswith("C02"):
         return "apple"
 
     return None
+
+
+def normalize_candidate_products(raw: Any) -> List[Dict[str, str]]:
+    """Normalize unique candidate product objects returned by REQUIRES_PRODUCT_NUMBER."""
+    if not isinstance(raw, list):
+        return []
+    seen = set()
+    normalized: List[Dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        pn = str(item.get("productNumber") or "").strip()
+        if not pn:
+            continue
+        key = pn.upper()
+        if key in seen:
+            continue
+        seen.add(key)
+        name = str(item.get("productName") or "").strip() or pn
+        normalized.append({"productNumber": pn, "productName": name})
+    return normalized
+
+
+def format_candidate_products(candidates: List[Dict[str, str]]) -> str:
+    """Format candidateProducts as concise comma-separated choices for logs."""
+    return ", ".join(
+        f"{c['productNumber']} ({c['productName']})" if c["productName"] != c["productNumber"] else c["productNumber"]
+        for c in candidates
+    )
 
 
 def calculate_warranty_months(start_date_str: Optional[str], end_date_str: Optional[str]) -> Optional[int]:
@@ -192,22 +228,42 @@ class CheckWarrantyClient:
             if e.code == 402:
                 logger.error("CheckWarranty credit balance exhausted (HTTP 402). Top up credits at checkwarranty.info/dashboard/billing")
                 sys.exit(2)
+            if e.code == 422:
+                try:
+                    raw_err = e.read().decode("utf-8")
+                    problem = json.loads(raw_err) if raw_err else {}
+                except Exception:
+                    problem = {}
+                candidates = normalize_candidate_products(problem.get("candidateProducts"))
+                err_code = str(problem.get("error") or "").upper()
+                if err_code == "REQUIRES_PRODUCT_NUMBER" or candidates:
+                    return {
+                        "status": "requires_product_number",
+                        "error": "REQUIRES_PRODUCT_NUMBER",
+                        "candidateProducts": candidates,
+                        "detail": problem.get("detail"),
+                    }
             logger.warning(f"CheckWarranty HTTP {e.code} for {path}")
             return None
         except urllib.error.URLError as e:
             logger.error(f"CheckWarranty connection error: {e}")
             return None
 
-    def lookup_device(self, serial: str, brand: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    def lookup_device(self, serial: str, brand: Optional[str] = None, pn: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Query CheckWarranty for a single serial number."""
         idempotency_key = str(uuid.uuid4())
         extra = {"Idempotency-Key": idempotency_key}
+        clean_pn = pn.strip() if isinstance(pn, str) and pn.strip() else None
 
         if brand:
-            payload = {"serialNumber": serial, "brand": brand}
+            payload: Dict[str, Any] = {"serialNumber": serial, "brand": brand}
+            if clean_pn and brand in ("hp", "hpe"):
+                payload["pn"] = clean_pn
             res = self._request("POST", "/devices/lookup", payload, extra_headers=extra)
         else:
             payload = {"serialNumber": serial}
+            if clean_pn:
+                payload["pn"] = clean_pn
             res = self._request("POST", "/devices/auto-detect", payload, extra_headers=extra)
 
         if not res:
@@ -231,8 +287,27 @@ class CheckWarrantyClient:
             status = res.get("status")
             if status in ("completed", "partial"):
                 items = res.get("items", [])
-                return items[0] if items and isinstance(items[0], dict) else None
+                if items and isinstance(items[0], dict):
+                    item = items[0]
+                    candidates = normalize_candidate_products(item.get("candidateProducts"))
+                    if item.get("status") == "failed" and candidates:
+                        return {
+                            "status": "requires_product_number",
+                            "error": "REQUIRES_PRODUCT_NUMBER",
+                            "candidateProducts": candidates,
+                        }
+                    return item
+                return None
             if status in ("failed", "error", "not_found"):
+                items = res.get("items", [])
+                if items and isinstance(items[0], dict):
+                    candidates = normalize_candidate_products(items[0].get("candidateProducts"))
+                    if candidates:
+                        return {
+                            "status": "requires_product_number",
+                            "error": "REQUIRES_PRODUCT_NUMBER",
+                            "candidateProducts": candidates,
+                        }
                 logger.warning(f"CheckWarranty async scan ended with status: {status}")
                 return res
         return None
@@ -373,12 +448,17 @@ def run_sync(args: argparse.Namespace) -> None:
     assets = snipe.get_hardware_assets(total_limit=args.limit, start_offset=cursor)
     logger.info(f"Fetched {len(assets)} hardware assets from Snipe-IT.")
 
-    stats = {"processed": 0, "updated": 0, "skipped": 0, "not_found": 0, "errors": 0}
+    stats = {"processed": 0, "updated": 0, "skipped": 0, "not_found": 0, "requires_pn": 0, "errors": 0}
 
     for asset in assets:
         asset_id = asset.get("id")
         serial = (asset.get("serial") or "").strip()
-        model_name = (asset.get("model", {}).get("name") or "") if isinstance(asset.get("model"), dict) else ""
+        model_obj = asset.get("model") if isinstance(asset.get("model"), dict) else {}
+        model_name = (model_obj.get("name") or "") if isinstance(model_obj, dict) else ""
+        mfg_obj = asset.get("manufacturer") if isinstance(asset.get("manufacturer"), dict) else {}
+        manufacturer_name = (mfg_obj.get("name") or "") if isinstance(mfg_obj, dict) else ""
+        pn_raw = asset.get("model_number") or model_obj.get("model_number") or ""
+        pn = str(pn_raw).strip() or None
         existing_warranty = extract_snipe_date(asset.get("warranty_expires"))
         existing_purchase = extract_snipe_date(asset.get("purchase_date"))
 
@@ -392,15 +472,28 @@ def run_sync(args: argparse.Namespace) -> None:
             stats["skipped"] += 1
             continue
 
-        brand = args.brand or detect_brand(serial, model_name)
+        brand = args.brand or detect_brand(serial, model_name, manufacturer_name)
         stats["processed"] += 1
 
-        logger.info(f"Querying CheckWarranty: #{asset_id} [Serial: {serial}, Brand: {brand or 'auto-detect'}]...")
+        logger.info(
+            f"Querying CheckWarranty: #{asset_id} [Serial: {serial}, Brand: {brand or 'auto-detect'}"
+            f"{f', PN: {pn}' if pn else ''}]..."
+        )
         if getattr(args, "plan", False):
             logger.info("[PLAN] Lookup required; no CheckWarranty request sent")
             stats["skipped"] += 1
             continue
-        result = cw.lookup_device(serial, brand)
+        result = cw.lookup_device(serial, brand, pn=pn) if pn else cw.lookup_device(serial, brand)
+
+        if result and result.get("status") == "requires_product_number":
+            candidates = normalize_candidate_products(result.get("candidateProducts"))
+            stats["requires_pn"] += 1
+            hint = format_candidate_products(candidates) or "none returned"
+            logger.warning(
+                f"Asset #{asset_id} ({serial}) requires Product Number (pn). "
+                f"Candidates: {hint}. Set Snipe-IT model_number to the matching productNumber and re-run."
+            )
+            continue
 
         if not result or result.get("status") == "not_found":
             logger.info(f"No warranty record found for serial {serial}")
@@ -439,7 +532,7 @@ def main():
     parser = argparse.ArgumentParser(description="Sync CheckWarranty data into Snipe-IT ITAM")
     parser.add_argument("--dry-run", action="store_true", help="Preview updates without modifying Snipe-IT")
     parser.add_argument("--limit", type=int, default=100, help="Max number of assets to inspect (default: 100)")
-    parser.add_argument("--brand", choices=["dell", "lenovo", "hp", "apple"], help="Filter by specific manufacturer brand")
+    parser.add_argument("--brand", choices=["dell", "lenovo", "hp", "hpe", "apple"], help="Filter by specific manufacturer brand")
     parser.add_argument("--force", action="store_true", help="Re-sync assets that already have warranty dates")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose logging")
 

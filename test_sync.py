@@ -4,10 +4,13 @@ Unit tests for Snipe-IT sync script.
 Tests brand detection, date formatting, API mapping, and dry-run execution.
 """
 
+import io
+import json
 import unittest
 from unittest.mock import MagicMock, patch
 import os
 import sys
+import urllib.error
 
 # Ensure sync can be imported
 sys.path.insert(0, os.path.dirname(__file__))
@@ -181,6 +184,82 @@ class TestSnipeItSync(unittest.TestCase):
         self.assertNotIn("warranty_months", payload)
         self.assertEqual(payload["_snipeit_warranty_exp_5"], "2026-01-01")
         self.assertEqual(payload["_snipeit_cpu_1"], "Intel Core i5-1145G7")
+
+    def test_detect_brand_hpe_before_hp(self):
+        self.assertEqual(detect_brand("2M2952039S", "HPE ProLiant ML30 Gen10", "Hewlett Packard Enterprise"), "hpe")
+        self.assertEqual(detect_brand("XYZ1234567", "ProLiant DL380 Gen10"), "hpe")
+        self.assertEqual(detect_brand("2M2952039S"), "hpe")
+        self.assertEqual(detect_brand("5CG1234567", "HP EliteBook 840 G8"), "hp")
+
+    def test_http_422_requires_product_number_and_batch_candidates(self):
+        client = CheckWarrantyClient("https://checkwarranty.info/api/v1", "cw_test_key")
+        body_422 = json.dumps({
+            "status": 422,
+            "error": "REQUIRES_PRODUCT_NUMBER",
+            "candidateProducts": [
+                {"productNumber": "P16927-S01", "productName": "HPE ML30 Gen10"},
+                {"productNumber": "639829-005", "productName": "HP DL380G7"},
+            ],
+        }).encode("utf-8")
+        err_422 = urllib.error.HTTPError(
+            "https://checkwarranty.info/api/v1/devices/lookup", 422, "Unprocessable Entity", {}, io.BytesIO(body_422)
+        )
+        with patch("urllib.request.build_opener") as mock_opener:
+            mock_opener.return_value.open.side_effect = err_422
+            res = client.lookup_device("2M211100RR", "hpe")
+        self.assertEqual(res["status"], "requires_product_number")
+        self.assertEqual(len(res["candidateProducts"]), 2)
+        self.assertEqual(res["candidateProducts"][0]["productNumber"], "P16927-S01")
+
+        # Async batch failed item with candidateProducts
+        batch_payload = {
+            "status": "failed",
+            "items": [{"candidateProducts": [{"productNumber": "77P01AV", "productName": "HP EliteBook"}]}],
+        }
+        with patch.object(client, "_request", return_value=batch_payload), patch("time.sleep"):
+            res_batch = client._poll_batch_result("batch-1", max_retries=1)
+        self.assertEqual(res_batch["status"], "requires_product_number")
+        self.assertEqual(res_batch["candidateProducts"][0]["productNumber"], "77P01AV")
+
+    @patch.dict(os.environ, {"SNIPEIT_URL": "https://snipe.local", "SNIPEIT_API_TOKEN": "tok", "CHECKWARRANTY_API_KEY": "cw_test_123"})
+    @patch("checkwarranty_snipeit_sync.CheckWarrantyClient")
+    @patch("checkwarranty_snipeit_sync.SnipeItClient")
+    def test_run_sync_forwards_model_number_as_pn_and_handles_requires_pn(self, mock_snipe_cls, mock_cw_cls):
+        mock_snipe = MagicMock()
+        mock_snipe_cls.return_value = mock_snipe
+        mock_snipe.get_hardware_assets.return_value = [
+            {
+                "id": 201,
+                "serial": "2M2952039S",
+                "model": {"name": "ProLiant ML30 Gen10", "model_number": "P06782-S01"},
+                "manufacturer": {"name": "Hewlett Packard Enterprise"},
+                "warranty_expires": None,
+            },
+            {
+                "id": 202,
+                "serial": "2M211100RR",
+                "model": {"name": "ProLiant Server"},
+                "manufacturer": {"name": "HPE"},
+                "warranty_expires": None,
+            },
+        ]
+        mock_cw = MagicMock()
+        mock_cw_cls.return_value = mock_cw
+        mock_cw.lookup_device.side_effect = [
+            {"status": "not_found"},
+            {
+                "status": "requires_product_number",
+                "candidateProducts": [{"productNumber": "P16927-S01", "productName": "HPE ML30 Gen10"}],
+            },
+        ]
+
+        args = argparse.Namespace(dry_run=True, limit=10, brand=None, force=False, verbose=False, plan=False, state_file=None)
+        run_sync(args)
+
+        self.assertEqual(mock_cw.lookup_device.call_count, 2)
+        first_call = mock_cw.lookup_device.call_args_list[0]
+        self.assertEqual(first_call[0], ("2M2952039S", "hpe"))
+        self.assertEqual(first_call[1], {"pn": "P06782-S01"})
 
 
 if __name__ == "__main__":

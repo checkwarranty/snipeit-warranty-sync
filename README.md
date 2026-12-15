@@ -22,7 +22,7 @@ Automate hardware warranty tracking and factory hardware specification enrichmen
 Most enterprise IT teams and refurbishers maintain serial numbers in Snipe-IT, but warranty expiration dates and factory hardware specifications (CPU, RAM, SSD capacity) remain blank or outdated.
 
 **`checkwarranty-snipeit-sync`** automatically:
-1. Scans Snipe-IT for laptops, desktops, and workstations (Dell, Lenovo, HP, Apple).
+1. Scans Snipe-IT for laptops, desktops, servers, and workstations (Dell, Lenovo, HP, HPE, Apple).
 2. Queries the official CheckWarranty B2B REST API for warranty coverage and factory component configurations.
 3. Automatically updates Snipe-IT asset records:
    - **Warranty Expiration Date** and coverage duration.
@@ -35,6 +35,7 @@ This integration connects to [CheckWarranty.info](https://checkwarranty.info) vi
 - [Dell Service Tag & Warranty Lookup](https://checkwarranty.info/dell-service-tag-lookup) (includes As-Built BOM specs & ship date)
 - [Lenovo Serial Number Warranty Status](https://checkwarranty.info/lenovo-warranty-status) (ThinkPad, ThinkCentre, IdeaPad)
 - [HP Serial Number & Warranty Check](https://checkwarranty.info/hp-warranty-check) (desktops, laptops, printers & Care Pack)
+- [HPE ProLiant Server Warranty Check](https://checkwarranty.info/hpe-warranty-check) (ProLiant servers, Apollo, Synergy & Aruba)
 - [Apple Coverage & Warranty Check](https://checkwarranty.info/apple-warranty-check) (Mac, iPhone, iPad)
 - [Bulk Warranty Scanner for CSV / Excel](https://checkwarranty.info/bulk-warranty-check) (audit up to 500 devices at once)
 - [CheckWarranty REST API & ITAM Docs](https://checkwarranty.info/docs/api)
@@ -120,7 +121,7 @@ python sync.py
 |---|---|---|
 | `--dry-run` | `false` | Run without modifying Snipe-IT asset records. |
 | `--limit <N>` | `100` | Maximum number of assets to process in one execution. |
-| `--brand <name>` | all | Filter by specific brand (`dell`, `lenovo`, `hp`, `apple`). |
+| `--brand <name>` | all | Filter by specific brand (`dell`, `lenovo`, `hp`, `hpe`, `apple`). |
 | `--force` | `false` | Re-check devices that already have warranty dates in Snipe-IT. |
 | `--verbose` | `false` | Enable detailed debug output for HTTP requests. |
 
@@ -162,6 +163,13 @@ Each queried serial is checked against `/api/v1/devices/lookup` (or `/api/v1/dev
 </p>
 
 ---
+
+---
+
+## Product Number (`pn`) & `REQUIRES_PRODUCT_NUMBER` (HP & HPE)
+
+* If an asset or its Snipe-IT model has `model_number` set, the sync automatically passes it as `pn` for HP/HPE lookups.
+* If CheckWarranty returns HTTP `422 REQUIRES_PRODUCT_NUMBER` with `candidateProducts` (multiple matching SKUs), the connector logs the candidate `productNumber` and `productName` pairs and increments `requires_pn` in the run summary. Update the model/asset `model_number` in Snipe-IT to the matching Product Number and re-run.
 
 ## Custom Field Mapping (Optional)
 
